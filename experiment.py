@@ -185,12 +185,14 @@ def main():
                         results[f'{view}__{key}'] = value.cpu().numpy()
             results['indices'] = indices.numpy()
             temporary = target.with_suffix('.partial')
+            save_start = time.monotonic()
             with temporary.open('wb') as file:
-                np.savez_compressed(file, **results)
+                np.savez(file, **results)
             temporary.replace(target)
+            save_seconds = time.monotonic() - save_start
             done = indices[-1].item() + 1
             elapsed = time.monotonic() - start
-            print(f'{done}/{len(rows)} images | elapsed {elapsed/60:.1f} min | ETA {elapsed/done*(len(rows)-done)/60:.1f} min', flush=True)
+            print(f'{done}/{len(rows)} images | save {save_seconds:.2f} s | elapsed {elapsed/60:.1f} min | ETA {elapsed/done*(len(rows)-done)/60:.1f} min', flush=True)
 
 
 if __name__ == '__main__':
