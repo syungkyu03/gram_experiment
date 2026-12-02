@@ -90,7 +90,7 @@ def official_rigid_batch_scores(model, images, noise_std):
 
 
 def main():
-    load_dotenv(Path(__file__).resolve().parent / '.env')
+    load_dotenv(Path(__file__).resolve().parents[1] / '.env')
     parser = argparse.ArgumentParser()
     parser.add_argument('--name', required=True)
     parser.add_argument('--size', type=int, choices=(224, 512), required=True)

@@ -10,8 +10,8 @@ import numpy as np
 
 from sklearn.metrics import roc_auc_score
 
-from analysis_details import write_csv
-from analyze import report
+from ex_analysis.analysis_details import write_csv
+from ex_analysis.analyze import report
 
 
 def plot_block_grams(archive, rows, num_blocks, run):

@@ -3,8 +3,8 @@ import csv
 from collections import defaultdict
 from pathlib import Path
 
-from analyze import report, summarize_aurocs
-from analysis_details import audit_scores, number, write_csv
+from ex_analysis.analyze import report, summarize_aurocs
+from ex_analysis.analysis_details import audit_scores, number, write_csv
 
 
 METRICS = ['lr_cross_ratio', 'far_patch', 'near_patch']

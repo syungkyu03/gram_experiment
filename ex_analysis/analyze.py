@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from sklearn.metrics import roc_auc_score
-from analysis_details import detailed_analysis
+from ex_analysis.analysis_details import detailed_analysis
 
 
 def report(summary, run, *, plot=True):

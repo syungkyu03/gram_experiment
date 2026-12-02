@@ -26,7 +26,7 @@ SCORE_FIELDS = [*MANIFEST_FIELDS, 'view', 'response_ll', 'response_lr', 'respons
 
 
 def main():
-    load_dotenv(Path(__file__).resolve().parent / '.env')
+    load_dotenv(Path(__file__).resolve().parents[1] / '.env')
     parser = argparse.ArgumentParser()
     parser.add_argument('--name', required=True)
     parser.add_argument('--data-root', default='/data/AIGI/GenImage')
