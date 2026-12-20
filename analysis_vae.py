@@ -13,13 +13,15 @@ from sklearn.metrics import roc_auc_score, roc_curve
 from scipy.stats import spearmanr
 
 from dataset import MANIFEST_FIELDS, read_image_manifest
-from experiment_vae import BASELINES, BINS, CONDITIONS, HIST_BINS, METHODS, METRICS
+from experiment_vae import (BASELINES, BINS, CONDITIONS, HIST_BINS, METHODS, METRICS,
+                            FFDNET_CONDITIONS, FFDNET_METRICS)
 
 
 RIGID = 'RIGID-style L/512'
 MAIN = tuple(f'{m}__{s}' for m in METHODS for s in
              ('conditional_error', 'normalized_conditional_error', 'crossfit_normalized_conditional_error'))
 FOCUS = ('clean_mse', 'negative_clean_mse', 'weak_mse', *MAIN, RIGID)
+PROJECTIONS = ('1F__linear_projection', '2F__linear_projection')
 
 
 def write_csv(path, fields, rows):
@@ -32,9 +34,12 @@ def write_csv(path, fields, rows):
 def load_run(run):
     data = run/'data'
     config = json.loads((data/'config.json').read_text(encoding='utf-8'))
-    names = [*BASELINES, *(f'{m}__{s}' for m in METHODS for s in METRICS)]
-    if config['schema'] != 1 or config['score_names'] != names or config['conditions'] != list(CONDITIONS):
-        raise ValueError('Unsupported VAE result schema')
+    is_ffdnet = config.get('model_kind') == 'ffdnet'
+    metrics = FFDNET_METRICS if is_ffdnet else METRICS
+    conditions = FFDNET_CONDITIONS if is_ffdnet else CONDITIONS
+    names = [*BASELINES, *(f'{m}__{s}' for m in METHODS for s in metrics)]
+    if config['schema'] != 1 or config['score_names'] != names or config['conditions'] != list(conditions):
+        raise ValueError('Unsupported reconstruction result schema')
     rows = read_image_manifest(data/'manifest.csv')
     n = len(rows)
     scores = np.empty((n, len(names)), np.float32)
@@ -42,8 +47,8 @@ def load_run(run):
     sizes = np.empty((n, 2), np.int32)
     joint = np.zeros((len(config['groups']), 2, HIST_BINS, HIST_BINS), np.int64)
     control_ids = np.array(config['control_indices'], dtype=int)
-    control_scores = np.empty((len(control_ids), len(CONDITIONS), len(names)), np.float32)
-    control_curves = np.empty((len(control_ids), len(CONDITIONS), 2, 3, BINS, 3), np.float32)
+    control_scores = np.empty((len(control_ids), len(conditions), len(names)), np.float32)
+    control_curves = np.empty((len(control_ids), len(conditions), 2, 3, BINS, 3), np.float32)
     seen, seen_controls = np.zeros(n, bool), np.zeros(len(control_ids), bool)
     for path in sorted(data.glob('shard_*.npz')):
         with np.load(path) as s:
@@ -254,8 +259,8 @@ def curve_report(output, curves, labels, groups, tag='main', plot=True):
 
 
 def save_plots(output, config, scores, labels, groups, macro, joint):
-    methods = [m for m in FOCUS if m in scores]
-    figure, axis = plt.subplots(figsize=(10,5))
+    methods = [m for m in (*FOCUS, *PROJECTIONS) if m in scores]
+    figure, axis = plt.subplots(figsize=(10, max(5, len(methods)*.42)))
     axis.barh(methods, [macro[m][7] for m in methods])
     axis.invert_yaxis()
     axis.set(xlim=(0,1), xlabel='Macro AUROC (higher score = fake)')
@@ -283,8 +288,10 @@ def save_plots(output, config, scores, labels, groups, macro, joint):
     np.savez_compressed(output/'joint_histograms.npz', counts=joint,
                         groups=np.array(config['groups']), methods=np.array(METHODS),
                         edges=np.linspace(-limit,limit,HIST_BINS+1))
-    fig,axes = plt.subplots(2,3,figsize=(12,7))
-    for ax,name in zip(axes.flat,MAIN):
+    distributions = [m for m in (*MAIN, *PROJECTIONS) if m in scores]
+    columns = (len(distributions)+1)//2
+    fig,axes = plt.subplots(2,columns,figsize=(4*columns,7))
+    for ax,name in zip(axes.flat,distributions):
         values = scores[name]
         bins = np.linspace(*np.quantile(values,[.005,.995]),65)
         if bins[-1] == bins[0]:
@@ -297,7 +304,8 @@ def save_plots(output, config, scores, labels, groups, macro, joint):
     fig.savefig(output/'score_distributions.png',dpi=150)
     plt.close(fig)
     fig,ax=plt.subplots(figsize=(7,6))
-    for method in ('negative_clean_mse', '1F__normalized_conditional_error', '2F__normalized_conditional_error', RIGID):
+    for method in ('negative_clean_mse', '1F__normalized_conditional_error', '2F__normalized_conditional_error',
+                   *PROJECTIONS, RIGID):
         if method not in scores:
             continue
         fpr_grid=np.linspace(0,1,501)
@@ -327,7 +335,8 @@ def control_report(output, config, rows, main, curves, control_ids, control_scor
     all_stats = [('main_matched',*row,0.) for row in main_stats]
     shifts, repeat = [], []
     curves_out = curve_report(output,curves[control_ids],labels,groups,'main_matched',False)
-    for j,condition in enumerate(CONDITIONS):
+    conditions = config['conditions']
+    for j,condition in enumerate(conditions):
         altered = score_dict(config,control_scores[:,j])
         stats = summarize(altered,labels,groups)
         all_stats.extend((condition,*r,r[7]-reference[r[0],r[1]]) for r in stats)
@@ -347,10 +356,11 @@ def control_report(output, config, rows, main, curves, control_ids, control_scor
     write_csv(output/'control_paired_shifts.csv',('condition','method','generator','label','n','mean_delta','median_delta'),shifts)
     write_csv(output/'noise_repeatability.csv',('method','generator','label','n','spearman','mean_absolute_change'),repeat)
     write_csv(output/'control_curves.csv',CURVE_FIELDS,curves_out)
-    fig,axes=plt.subplots(1,2,figsize=(13,5))
-    for j,method in enumerate(('1F__normalized_conditional_error','2F__normalized_conditional_error')):
-        a=axes[j]
-        cond=['main_matched',*CONDITIONS]
+    methods = [m for m in ('1F__normalized_conditional_error','2F__normalized_conditional_error',
+                           *PROJECTIONS) if m in selected]
+    fig,axes=plt.subplots(1,len(methods),figsize=(6.5*len(methods),5))
+    for a,method in zip(axes,methods):
+        cond=['main_matched',*conditions]
         auc={(r[0],r[1]):r[8] for r in all_stats if r[2]=='macro'}
         a.bar(range(len(cond)),[auc[c,method] for c in cond])
         a.set(xticks=range(len(cond)),xticklabels=cond,ylim=(0,1),title=method,ylabel='Macro AUROC')
@@ -399,13 +409,15 @@ def render_examples(run, output, rows, config):
     write_csv(dest/'selection.csv',('index',*MANIFEST_FIELDS,'plot'),records)
 
 
-def main():
-    parser=argparse.ArgumentParser(description=__doc__)
+def main(*, model_kind='vae'):
+    parser=argparse.ArgumentParser(description=f'Analyze the GenImage {model_kind.upper()} residual experiment')
     parser.add_argument('--run',type=Path,required=True)
     parser.add_argument('--rigid-scores',type=Path,help='Existing gram_vitl_512/scores.csv or cr_full/report/scores.csv')
     parser.add_argument('--seed',type=int,default=42)
     args=parser.parse_args()
     config,rows,values,curves,sizes,joint,cids,cvalues,ccurves=load_run(args.run)
+    if config.get('model_kind', 'vae') != model_kind:
+        parser.error(f'This command expects a {model_kind} experiment')
     labels,groups=groups_and_labels(rows)
     if any(labels[idx].all() or not labels[idx].any() for idx in groups.values()):
         raise ValueError('Each generator must have both classes')
@@ -442,6 +454,12 @@ def main():
         write_csv(output/'discovery_heldout.csv',('subset','direction_multiplier',*SUMMARY_FIELDS),
                   [('discovery_raw',1,*r) for r in discovery]+[('heldout_raw',1,*r) for r in fixed]+
                   [('heldout_discovery_direction',direction[r[0]],*r) for r in oriented_stats])
+        if model_kind == 'ffdnet':
+            auc = {(r[0], r[1]): r[7] for r in oriented_stats}
+            write_csv(output/'heldout_comparison.csv', ('method', 'direction_multiplier', *groups,
+                      'macro_auroc', 'worst_auroc'),
+                      ((r[0], direction[r[0]], *(auc.get((r[0], g), '') for g in groups), r[7], r[-1])
+                       for r in oriented_stats if r[1] == 'macro'))
     matched=native_matching(sizes,labels,groups,args.seed)
     write_csv(output/'native_size_matched.csv',SUMMARY_FIELDS,summarize(scores,labels,groups,matched))
     matched_stats = []
@@ -466,9 +484,12 @@ def main():
         discovery_direction='one sign per method chosen using discovery macro only',
         curves='image-weighted, per-channel quantile bins; absent bins excluded',
         joint_histogram='pixel counts; edge bins include overflow',
-        interpretation='Stable Diffusion VAE is not an ideal noise-conditioned MMSE estimator'),indent=2),encoding='utf-8')
+        interpretation=('FFDNet conditions on Gaussian noise sigma and was trained for denoising; '
+                        'conditional-mean optimality is an empirical assumption'
+                        if model_kind == 'ffdnet' else
+                        'Stable Diffusion VAE is not an ideal noise-conditioned MMSE estimator')),indent=2),encoding='utf-8')
     print('Method                                      Macro AUROC',flush=True)
-    for name in FOCUS:
+    for name in (*FOCUS, *PROJECTIONS):
         if name in macro:
             print(f'{name:43s} {macro[name][7]:.4f}',flush=True)
     print(f'Report: {output}',flush=True)

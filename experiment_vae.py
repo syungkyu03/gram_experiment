@@ -33,6 +33,9 @@ BASELINES = ('clean_mse', 'clean_l1', 'weak_mse', 'strong_mse', 'input_variance'
              'strong_output_out_of_range')
 CONDITIONS = ('jpeg95', 'blur', 'vae_reconstruction', 'repeat_noise', 'clipped_noise',
               'shuffled_residual')
+FFDNET_METRICS = (*METRICS, 'linear_projection')
+FFDNET_CONDITIONS = tuple('ffdnet_reconstruction' if c == 'vae_reconstruction' else c
+                          for c in CONDITIONS)
 
 
 class VAEImages(Dataset):
@@ -193,7 +196,7 @@ def baselines(x, clean, weak, strong, ys, yt):
 
 
 @torch.inference_mode()
-def reconstruct(model, x):
+def reconstruct(model, x, sigma=0.0):
     # AutoencoderKL expects [-1,1]; preserve out-of-range observations in the
     # main experiment and retain raw decoder outputs for all residual scores.
     latent = model.encode(2 * x - 1).latent_dist.mode()
@@ -202,7 +205,7 @@ def reconstruct(model, x):
 
 @torch.inference_mode()
 def score_batch(model, x, indices, config, *, repeat=0, clip=False, histogram=False, clean=None,
-                shuffle_only=False, views=None):
+                shuffle_only=False, views=None, restore=reconstruct):
     if views is None:
         a, b = noise_like(x, indices, config['seed'], repeat)
         ys = x + config['weak'] * a
@@ -212,15 +215,21 @@ def score_batch(model, x, indices, config, *, repeat=0, clip=False, histogram=Fa
         if clip:
             yt = yt.clamp(0, 1)
         if clean is None:
-            clean = reconstruct(model, x)
-        weak, strong = reconstruct(model, ys), reconstruct(model, yt)
+            clean = restore(model, x, 0.0)
+        weak = restore(model, ys, config['weak'])
+        strong = restore(model, yt, config['strong'])
     else:
         clean, ys, yt, weak, strong = views
     e, r, u = x - weak, ys - weak, weak - strong
     if shuffle_only:
         r, u = shuffled(r, indices, config['seed']), shuffled(u, indices, config['seed'])
     outputs = [residual_scores(e, v, histogram) for v in (r, u)]
-    scores = torch.cat((baselines(x, clean, weak, strong, ys, yt), *[o[0] for o in outputs]), dim=1)
+    residual_values = [o[0] for o in outputs]
+    if '2F__linear_projection' in config.get('score_names', ()):
+        # MSE reduction from a least-squares fit E ~= alpha * V through the origin.
+        residual_values = [torch.cat((v, (v[:, 1].square() /
+                           v[:, 0].clamp_min(1e-20))[:, None]), dim=1) for v in residual_values]
+    scores = torch.cat((baselines(x, clean, weak, strong, ys, yt), *residual_values), dim=1)
     curves = torch.stack([o[1] for o in outputs], dim=1)
     hist = torch.stack([o[2] for o in outputs], dim=1) if histogram else None
     return scores, curves, hist, (clean, ys, yt, weak, strong)
@@ -254,8 +263,11 @@ def load_model(config, device):
             .requires_grad_(False).eval().to(device))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, model_kind='vae', model_loader=load_model, restore=reconstruct):
+    is_ffdnet = model_kind == 'ffdnet'
+    metrics = FFDNET_METRICS if is_ffdnet else METRICS
+    conditions = FFDNET_CONDITIONS if is_ffdnet else CONDITIONS
+    parser = argparse.ArgumentParser(description=f'GenImage {model_kind.upper()} residual experiment')
     parser.add_argument('--name', required=True)
     parser.add_argument('--output-root', type=Path, default=Path('results'))
     parser.add_argument('--manifest', type=Path)
@@ -268,8 +280,9 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--weak', type=float, default=10/255)
     parser.add_argument('--strong', type=float, default=25/255)
-    parser.add_argument('--model', default=MODEL_ID)
-    parser.add_argument('--revision', default='31f26fdeee1355a5c34592e401dd41e45d25a493', help='Hugging Face revision')
+    parser.add_argument('--model', default='cszn/KAIR/ffdnet_color.pth' if is_ffdnet else MODEL_ID)
+    parser.add_argument('--revision', default='v1.0' if is_ffdnet else '31f26fdeee1355a5c34592e401dd41e45d25a493',
+                        help='Model weight release or revision')
     parser.add_argument('--controls-per-group', type=int, default=100,
                         help='Paired controls per generator and label (0 disables)')
     parser.add_argument('--examples-per-group', type=int, default=2)
@@ -284,6 +297,8 @@ def main():
     if not 0 < args.weak < args.strong or min(args.controls_per_group, args.examples_per_group,
                                                args.pilot_per_group) < 0:
         parser.error('Require 0 < weak < strong and nonnegative subset sizes')
+    if is_ffdnet and args.strong > 75/255:
+        parser.error('FFDNet supports noise standard deviations up to 75/255')
     samples = None if args.samples == 'all' else int(args.samples)
     if samples is not None and samples < 1:
         parser.error('Samples must be positive')
@@ -299,13 +314,13 @@ def main():
     controls = set(stratified_indices(rows, args.controls_per_group, args.seed+1))
     examples = set(stratified_indices(rows, args.examples_per_group, args.seed+2))
     pilot = stratified_indices(rows, args.pilot_per_group, args.seed+3)
-    score_names = [*BASELINES, *(f'{m}__{s}' for m in METHODS for s in METRICS)]
+    score_names = [*BASELINES, *(f'{m}__{s}' for m in METHODS for s in metrics)]
     group_names = sorted({(r['generator'], r['label']) for r in rows})
     group_ids = np.array([group_names.index((r['generator'], r['label'])) for r in rows])
     config = dict(schema=1, model_id=args.model, revision=args.revision, size=args.size,
                   batch_size=args.batch_size, seed=args.seed, weak=args.weak, strong=args.strong,
                   bins=BINS, hist_bins=HIST_BINS, hist_limit=HIST_LIMIT, score_names=score_names,
-                  groups=[list(g) for g in group_names], conditions=list(CONDITIONS),
+                  groups=[list(g) for g in group_names], conditions=list(conditions),
                   control_indices=sorted(controls), example_indices=sorted(examples), pilot_indices=pilot,
                   preprocess='EXIF, RGB, bicubic square resize, [0,1]; VAE input 2*x-1',
                   precision='float32', latent='mode', main_clip=False,
@@ -313,6 +328,10 @@ def main():
                   crossfit='32px spatial checkerboard; held-out MSE improvement',
                   high_frequency='mean squared horizontal/vertical finite difference',
                   control_order='JPEG/blur applied after resize; VAE control uses clipped clean reconstruction')
+    if is_ffdnet:
+        config.update(model_kind='ffdnet', preprocess='EXIF, RGB, bicubic square resize, [0,1]; FFDNet RGB input',
+                      latent=None, clean_sigma=0.0, noise_conditioning='sigma in [0,1], matched to input noise level',
+                      control_order='JPEG/blur applied after resize; FFDNet control uses clipped sigma=0 output')
     if args.resume:
         if json.loads((data/'config.json').read_text(encoding='utf-8')) != config:
             parser.error('Resume requires the identical configuration')
@@ -339,7 +358,7 @@ def main():
         print(f'All {len(rows):,} images already scored at {data}')
         return
 
-    model = load_model(config, args.device)
+    model = model_loader(config, args.device)
     loader = DataLoader(Subset(VAEImages(rows, args.size), range(start_index, len(rows))),
                         batch_size=args.batch_size, num_workers=args.num_workers,
                         pin_memory=torch.device(args.device).type == 'cuda')
@@ -349,7 +368,7 @@ def main():
     for idx, rgb, native in loader:
         indices = idx.tolist()
         x = rgb.to(args.device, non_blocking=True).float() / 255
-        scores, curves, hist, views = score_batch(model, x, indices, config, histogram=True)
+        scores, curves, hist, views = score_batch(model, x, indices, config, histogram=True, restore=restore)
         save_examples(example_dir, indices, examples, x, views)
         present_groups, inverse = np.unique(group_ids[idx.numpy()], return_inverse=True)
         hist_sum = np.zeros((len(present_groups), len(METHODS), HIST_BINS, HIST_BINS), dtype=np.int64)
@@ -360,13 +379,13 @@ def main():
             ids = [indices[j] for j in local]
             subset = x[local]
             saved = tuple(v[local] for v in views)
-            for condition in CONDITIONS:
+            for condition in conditions:
                 clean = None
                 if condition == 'jpeg95':
                     modified = jpeg_images(subset)
                 elif condition == 'blur':
                     modified = blur_images(subset)
-                elif condition == 'vae_reconstruction':
+                elif condition in ('vae_reconstruction', 'ffdnet_reconstruction'):
                     modified = saved[0].clamp(0, 1)
                 else:
                     modified, clean = subset, saved[0]
@@ -374,14 +393,14 @@ def main():
                     model, modified, ids, config, repeat=int(condition == 'repeat_noise'),
                     clip=condition == 'clipped_noise', clean=clean,
                     views=saved if condition == 'shuffled_residual' else None,
-                    shuffle_only=condition == 'shuffled_residual')
+                    shuffle_only=condition == 'shuffled_residual', restore=restore)
                 control_values.append(as_numpy(values))
                 control_curves.append(as_numpy(conditional))
         atomic_npz(data/f'shard_{indices[0]:06d}.npz', indices=idx.numpy(), native_sizes=native.numpy(),
                    scores=as_numpy(scores), curves=as_numpy(curves), hist_groups=present_groups,
                    joint_hist=hist_sum, control_indices=np.array([indices[j] for j in local], dtype=np.int64),
-                   control_scores=np.stack(control_values, axis=1) if local else np.empty((0,len(CONDITIONS),len(score_names)),np.float32),
-                   control_curves=np.stack(control_curves, axis=1) if local else np.empty((0,len(CONDITIONS),2,3,BINS,3),np.float32))
+                   control_scores=np.stack(control_values, axis=1) if local else np.empty((0,len(conditions),len(score_names)),np.float32),
+                   control_curves=np.stack(control_curves, axis=1) if local else np.empty((0,len(conditions),2,3,BINS,3),np.float32))
         done, now = indices[-1]+1, time.monotonic()
         if now-last_print >= 10 or done == len(rows):
             rate = (done-start_index)/max(now-start, 1e-6)
